@@ -1,0 +1,8 @@
+node_modules/
+.wrangler/
+dist/
+*.log
+.env
+.dev.vars
+CLAUDE_REVIEW.md
+src/vendor/

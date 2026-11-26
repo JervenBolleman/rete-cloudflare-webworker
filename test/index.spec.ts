@@ -1,0 +1,228 @@
+import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { beforeAll, describe, expect, it } from "vitest";
+import engine from "../src/vendor/rete_wasm_async.js";
+import wasmModule from "../src/vendor/rete_wasm_bg.wasm";
+import worker from "../src/index";
+
+const NTRIPLES = `<https://example.org/alice> <https://schema.org/name> "Alice" .
+<https://example.org/alice> <https://schema.org/knows> <https://example.org/bob> .
+<https://example.org/bob> <https://schema.org/name> "Bob"@en .
+`;
+
+const ORIGIN = "https://data.example";
+const PATH = "/graph.rete";
+const DATA_URL = `${ORIGIN}${PATH}`;
+
+// Range requests the fixture has answered, so a test can tell whether a query
+// read the file or was served from the resident graph.
+let rangeRequests = 0;
+
+beforeAll(async () => {
+  // A real .rete image, built by the rete engine itself.
+  await engine({ module_or_path: wasmModule });
+  const bytes = engine.build(NTRIPLES, "nt");
+
+  // Serve it the way a static host does: 206 Partial Content for Range
+  // requests, and the whole file otherwise. The engine reads through the
+  // global fetch(), so stubbing it covers every range read the query makes.
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (!url.startsWith(DATA_URL)) {
+      return realFetch(input, init);
+    }
+    const range = new Headers(init?.headers).get("range");
+    if (range === null) {
+      return new Response(bytes, { headers: { "content-length": String(bytes.length) } });
+    }
+    rangeRequests += 1;
+    const match = /^bytes=(\d+)-(\d*)$/.exec(range);
+    const start = Number(match![1]);
+    const end = Math.min(match![2] ? Number(match![2]) : bytes.length - 1, bytes.length - 1);
+    return new Response(bytes.slice(start, end + 1), {
+      status: 206,
+      headers: {
+        "content-range": `bytes ${start}-${end}/${bytes.length}`,
+        "content-length": String(end - start + 1),
+        "accept-ranges": "bytes",
+      },
+    });
+  }) as typeof fetch;
+});
+
+// Reads a body as UTF-8 bytes. Response.text() warns on non-text media types.
+async function text(response: Response): Promise<string> {
+  return new TextDecoder().decode(await response.arrayBuffer());
+}
+
+async function callWorker(request: Request): Promise<Response> {
+  const env = { DATA_URL, PUBLIC_ENDPOINT_URL: "", EDITOR_CSS_URL: "" } as unknown as Env;
+  const incoming = new Request<unknown, IncomingRequestCfProperties>(request);
+  const ctx = createExecutionContext();
+  const response = await worker.fetch!(incoming, env, ctx);
+  await waitOnExecutionContext(ctx);
+  return response;
+}
+
+function sparqlGet(query: string, accept?: string): Request {
+  return new Request(`https://example.com/sparql/?query=${encodeURIComponent(query)}`, {
+    headers: accept ? { Accept: accept } : {},
+  });
+}
+
+describe("rete SPARQL worker", () => {
+  it("answers a SELECT query as SPARQL JSON", async () => {
+    const response = await callWorker(
+      sparqlGet("SELECT ?name WHERE { ?s <https://schema.org/name> ?name } ORDER BY ?name"),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("application/sparql-results+json");
+    const body = await response.json<{
+      head: { vars: string[] };
+      results: { bindings: { name: { type: string; value: string } }[] };
+    }>();
+    expect(body.head.vars).toEqual(["name"]);
+    expect(body.results.bindings.map((b) => b.name.value)).toEqual(["Alice", "Bob"]);
+    expect(body.results.bindings[0].name).toEqual({ type: "literal", value: "Alice" });
+    // The query read the file through range requests, not a whole-file download.
+    expect(rangeRequests).toBeGreaterThan(0);
+  });
+
+  it("returns IRIs as uri terms and language tags as xml:lang", async () => {
+    const response = await callWorker(
+      sparqlGet("SELECT ?o WHERE { <https://example.org/alice> <https://schema.org/knows> ?o }"),
+    );
+    const body = await response.json<{ results: { bindings: { o: object }[] } }>();
+    expect(body.results.bindings[0].o).toEqual({ type: "uri", value: "https://example.org/bob" });
+
+    const tagged = await callWorker(
+      sparqlGet('SELECT ?n WHERE { <https://example.org/bob> <https://schema.org/name> ?n }'),
+    );
+    const taggedBody = await tagged.json<{ results: { bindings: { n: object }[] } }>();
+    expect(taggedBody.results.bindings[0].n).toEqual({ type: "literal", value: "Bob", "xml:lang": "en" });
+  });
+
+  it("answers an ASK query as SPARQL JSON", async () => {
+    const response = await callWorker(sparqlGet("ASK { ?s ?p ?o }"));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("application/sparql-results+json");
+    expect(await response.json()).toEqual({ head: {}, boolean: true });
+  });
+
+  it("answers a CONSTRUCT query as N-Triples", async () => {
+    const response = await callWorker(
+      sparqlGet(
+        "CONSTRUCT { ?s <https://schema.org/name> ?n } WHERE { ?s <https://schema.org/name> ?n }",
+        "application/n-triples",
+      ),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("application/n-triples");
+    const lines = (await text(response)).trim().split("\n").sort();
+    expect(lines).toEqual([
+      '<https://example.org/alice> <https://schema.org/name> "Alice" .',
+      '<https://example.org/bob> <https://schema.org/name> "Bob"@en .',
+    ]);
+  });
+
+  it("answers a DESCRIBE query as N-Triples by default", async () => {
+    const response = await callWorker(sparqlGet("DESCRIBE <https://example.org/bob>"));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("application/n-triples");
+    expect(await text(response)).toContain('<https://example.org/bob> <https://schema.org/name> "Bob"@en .');
+  });
+
+  it("answers CONSTRUCT as Turtle when Turtle is asked for alone", async () => {
+    const response = await callWorker(
+      sparqlGet("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }", "text/turtle"),
+    );
+
+    expect(response.headers.get("Content-Type")).toBe("text/turtle");
+  });
+
+  it("returns 406 when SELECT is asked for in a format it cannot send", async () => {
+    const response = await callWorker(sparqlGet("SELECT * WHERE { ?s ?p ?o }", "text/csv"));
+
+    expect(response.status).toBe(406);
+  });
+
+  it("returns 406 when CONSTRUCT is asked for in a format it cannot send", async () => {
+    const response = await callWorker(
+      sparqlGet("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }", "application/rdf+xml"),
+    );
+
+    expect(response.status).toBe(406);
+  });
+
+  it("answers a POST with an application/sparql-query body", async () => {
+    const response = await callWorker(
+      new Request("https://example.com/sparql/", {
+        method: "POST",
+        headers: { "Content-Type": "application/sparql-query" },
+        body: "ASK { ?s ?p ?o }",
+      }),
+    );
+
+    expect(await response.json()).toEqual({ head: {}, boolean: true });
+  });
+
+  it("returns 400 for a query the engine rejects", async () => {
+    const response = await callWorker(sparqlGet("SELECT WHERE {"));
+
+    expect(response.status).toBe(400);
+  });
+
+  it("returns 400 for a missing query", async () => {
+    const response = await callWorker(new Request("https://example.com/sparql/"));
+
+    expect(response.status).toBe(400);
+  });
+
+  it("refuses dataset parameters it cannot honour", async () => {
+    const response = await callWorker(
+      new Request(
+        "https://example.com/sparql/?query=ASK%20%7B%7D&default-graph-uri=https%3A%2F%2Fexample.org%2Fg",
+      ),
+    );
+
+    expect(response.status).toBe(400);
+  });
+
+  it("serves the editor page to a browser", async () => {
+    const response = await callWorker(
+      new Request("https://example.com/sparql/", { headers: { Accept: "text/html" } }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+    expect(await response.text()).toContain("<sparql-editor");
+  });
+
+  it("serves the editor page at the root", async () => {
+    const response = await callWorker(new Request("https://example.com/"));
+
+    expect(await response.text()).toContain("<sparql-editor");
+  });
+
+  it("redirects /sparql to /sparql/", async () => {
+    const response = await callWorker(new Request("https://example.com/sparql?query=x"));
+
+    expect(response.status).toBe(308);
+    expect(response.headers.get("Location")).toBe("/sparql/?query=x");
+  });
+
+  it("answers a repeat query from the resident graph with no new range requests", async () => {
+    const query = "SELECT ?name WHERE { ?s <https://schema.org/name> ?name }";
+    await text(await callWorker(sparqlGet(query)));
+    const before = rangeRequests;
+
+    const response = await callWorker(sparqlGet(query));
+
+    expect(response.status).toBe(200);
+    expect(rangeRequests).toBe(before);
+  });
+});

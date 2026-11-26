@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "rete-cloudflare-webworker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-22",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    // URL of the .rete file to query. Replace this with the URL of your own
+    // static file before deploying. The host must serve HTTP Range requests
+    // (206 Partial Content) and allow CORS for GET, as S3, R2 and GitHub Pages
+    // do. Only the byte ranges a query needs are read, not the whole file.
+    "DATA_URL": "https://example.com/data.rete",
+    // Public URL of this SPARQL endpoint, as people query it, e.g.
+    // "https://sparql.example.org/sparql/" behind a custom domain. The query
+    // editor queries it. Leave empty for /sparql/ on the address the Worker
+    // is reached at.
+    "PUBLIC_ENDPOINT_URL": "",
+    // URL of a stylesheet for the SPARQL editor page that browsers get from
+    // /sparql/ without a query. Replaces the minimal default CSS (see
+    // src/editor-page.ts). Leave empty to keep the default.
+    "EDITOR_CSS_URL": ""
+  }
+}

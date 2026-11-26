@@ -1,0 +1,33 @@
+// Types for the vendored Asyncify glue (src/vendor/rete_wasm_async.js). Only
+// the parts the Worker uses are declared. The glue exports a lot more.
+
+export interface RemoteGraph {
+  /** JSON: { quads, ... } from the header and the reads so far. */
+  stats(): string;
+  free(): void;
+}
+
+export interface ReteEngine {
+  /** Initialize the wasm module. Pass the compiled WebAssembly.Module. */
+  (init: { module_or_path: WebAssembly.Module }): Promise<unknown>;
+  /** Open a remote .rete by URL. Only the header is read here. */
+  reteOpenRemote(url: string): Promise<RemoteGraph>;
+  /**
+   * Run a query against an open graph. Resolves to the engine's JSON
+   * envelope, for format "json": { kind, vars, rows } for SELECT,
+   * { kind: "ask", boolean } for ASK, { kind: "construct", triples } for
+   * CONSTRUCT and DESCRIBE, where each triple is three N-Triples tokens.
+   */
+  reteQueryRemote(
+    graph: RemoteGraph,
+    query: string,
+    format: string,
+    reasoned: boolean,
+    unionDefault: boolean,
+  ): Promise<string>;
+  /** Build a .rete image from RDF text, in memory. No network. */
+  build(text: string, format: string): Uint8Array;
+}
+
+declare const wasm_bindgen: ReteEngine;
+export default wasm_bindgen;
