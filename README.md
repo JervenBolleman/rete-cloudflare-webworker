@@ -67,8 +67,15 @@ graphs inside the file and has no dataset override yet.
 
 ## Measured
 
-Against a 678 KB `.rete` built from `rhea-01mb.ttl` (about 19,700 triples),
-served by rete's `scripts/range_server.py`, through `wrangler dev`:
+All runs use rete's `scripts/range_server.py` serving the `.rete` file, with the
+Worker running under `wrangler dev`. `wrangler dev` runs locally and does not
+enforce the production subrequest or memory limits, so these numbers show what
+a query costs, not whether production accepts it.
+
+Range requests are counted at the range server, one per `206` response.
+"Warm" is the same query repeated on the resident graph.
+
+### Rhea, 678 KB (`rhea-01mb.ttl`, about 19,700 triples)
 
 | Query | Range requests, cold | Range requests, warm |
 |---|---|---|
@@ -76,18 +83,47 @@ served by rete's `scripts/range_server.py`, through `wrangler dev`:
 | labels, `LIMIT 3` | 0 (already read) | 0 |
 | two-pattern join with `FILTER` and `ORDER BY` | 3 | 0 |
 
+### Rhea, 15 MB (`rhea-20mb.ttl`, 380,316 triples, a 15.2 MB `.rete`)
+
+| Query | Time | Range requests, cold | Range requests, warm |
+|---|---|---|---|
+| `SELECT (COUNT(*) …)` over all triples | 0.26 s | 6 | 0 (0.14 s) |
+| labels containing "ethyl", `ORDER BY`, `LIMIT 5` | 0.15 s | 11 | — |
+| `GROUP BY` class, top 5 | 0.03 s | 0 | — |
+| `CONSTRUCT` 100 triples | 0.02 s | 1 | — |
+
+### ChEBI, 358 MB RDF/XML (`chebi.owl`, about 3.7 M triples, a 208 MB `.rete`)
+
+| Query | Time | Range requests, cold | Range requests, warm |
+|---|---|---|---|
+| `SELECT (COUNT(*) …)` over all triples | 2.8 s | 12 | 0 (2.5 s) |
+| labels containing "caffeine", `LIMIT 5` | 1.7 s | **52** | — |
+| `rdfs:subClassOf` count | 0.23 s | 2 | — |
+| `GROUP BY` type, top 5 | 0.23 s | 1 | — |
+| `CONSTRUCT` 100 triples | 0.03 s | 0 | — |
+
+Six concurrent label queries on each large file returned valid JSON with the
+expected row counts. Their timing was not recorded, because the run stopped
+before its summary line.
+
+Workerd resident memory for the whole `wrangler dev` process tree was 279 to
+315 MB on the 15 MB file and 334 to 443 MB on ChEBI. That is not a per-isolate
+figure, so it does not measure the 128 MB isolate limit.
+
 The bundle is 2.36 MB gzipped, under the free plan's 3 MB limit with little
 room to spare.
 
 ## Limits
 
 - **Subrequests.** Each range read is a `fetch()`, and Workers cap subrequests
-  per request (50 on the free plan, 10,000 on paid). The queries above used 3.
-  A query that scans much of a large file could exceed 50, so a large file on
-  the free plan may need the paid plan. Not measured on a large file.
+  per request: 50 on the free plan, 10,000 on paid. The label search on ChEBI
+  used 52 range reads cold, which is over the free-plan limit. On the free plan
+  that query would fail on a cold resident graph. The other queries measured
+  used at most 12 range reads. A query over a large file can therefore need the
+  paid plan. The production limits were not tested, only the request counts.
 - **Memory.** The engine reserves a 16 MiB Asyncify stack, and a Worker isolate
-  has a 128 MB limit. The resident graph's block cache is not capped here.
-  Memory under load on a large file is not measured.
+  has a 128 MB limit. The resident graph's block cache is not capped here. The
+  per-isolate memory on the large files was not measured.
 - **One query at a time per isolate.** The glue runs queries serially, because
   the Asyncify stack is shared. Concurrent requests to one isolate wait in turn.
 - **Result formats.** SPARQL XML, CSV and TSV are not produced. Turtle is only
