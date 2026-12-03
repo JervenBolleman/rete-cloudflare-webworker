@@ -65,6 +65,59 @@ asks for HTML with no query gets the SPARQL editor.
 `default-graph-uri` and `named-graph-uri` are refused with 400. rete keeps named
 graphs inside the file and has no dataset override yet.
 
+## Publish from GitHub Actions
+
+`.github/workflows/publish.yml` is a reusable workflow that does the whole
+pipeline in one job: it checks out the calling repository's RDF file, runs the
+Worker's tests, builds a `.rete` file with the pinned rete release, uploads it
+to an R2 bucket, and deploys the Worker with `DATA_URL` pointing at it.
+
+Call it from another repository:
+
+```yaml
+jobs:
+  publish:
+    uses: OWNER/rete-cloudflare-webworker/.github/workflows/publish.yml@v1
+    with:
+      worker-repository: OWNER/rete-cloudflare-webworker
+      rdf-file: data/graph.ttl
+      rdf-format: ttl
+      r2-bucket: my-rete-data
+      public-data-url: https://pub-0123456789abcdef.r2.dev/graph.rete
+      worker-name: my-sparql-endpoint
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+```
+
+Inputs:
+
+| Input | Required | Default | Meaning |
+|---|---|---|---|
+| `worker-repository` | yes | | `owner/name` of this repository, to check out the Worker |
+| `worker-ref` | no | `main` | branch, tag or commit of the Worker to deploy |
+| `rete-ref` | no | `v0.7.8` | rete release tag; the engine is vendored from its `docs/` |
+| `rdf-file` | yes | | RDF file in the calling repository |
+| `rdf-format` | yes | | `ttl`, `nt`, `nq`, `trig`, `rdfxml`, `jsonld` or `yamlld` |
+| `r2-bucket` | yes | | R2 bucket for the `.rete` file |
+| `r2-key` | no | file name with `.rete` | object name in the bucket |
+| `public-data-url` | yes | | public URL of the uploaded file; the Worker reads it |
+| `worker-name` | yes | | name of the Worker to deploy |
+| `deploy` | no | `true` | set `false` to build and upload only |
+
+Secrets: `CLOUDFLARE_API_TOKEN` needs R2 object read and write and Workers
+script edit on the account. `CLOUDFLARE_ACCOUNT_ID` is the account. The bucket
+must allow public reads at `public-data-url`, and must answer `Range` requests.
+
+Limits of the workflow:
+
+- It builds a single RDF file. Jelly is not supported.
+- The job runs on a GitHub-hosted runner with the default memory. The build of
+  the 358 MB ChEBI file was measured on a local machine, not on a runner.
+- A private `worker-repository` needs a token with read access; the workflow
+  only passes the default `GITHUB_TOKEN`, so make the repository public or add
+  a token input before using it that way.
+
 ## Measured
 
 All runs use rete's `scripts/range_server.py` serving the `.rete` file, with the
