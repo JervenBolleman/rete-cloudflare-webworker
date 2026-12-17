@@ -25,7 +25,17 @@ if (format === "jelly") {
   process.exit(2);
 }
 const started = Date.now();
-const bytes = engine.build(await readFile(path, "utf8"), format);
+// A text build takes the whole file as a JavaScript string, and V8 caps a
+// string at about 512 MB (a larger file fails with "Invalid string length").
+// Past this size, build_bytes takes the raw bytes instead. It gives a slightly
+// different file for the same input (it derives a card), so the text path
+// stays for smaller files.
+const BYTES_PATH_ABOVE = 256 * 1024 * 1024;
+const data = await readFile(path);
+const bytes =
+  size > BYTES_PATH_ABOVE
+    ? engine.build_bytes(data, format, "", "", false)
+    : engine.build(data.toString("utf8"), format);
 await writeFile(output, bytes);
 console.log(
   `built ${output}: ${bytes.length} bytes from ${path} (${size} bytes, ${format}) in ${Date.now() - started} ms`,
