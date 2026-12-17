@@ -85,7 +85,21 @@ rete_name="${key:-${name%.*}.rete}"
 rete="$work/$rete_name"
 
 echo "downloading $url"
-curl -fsSL -A "download-rdf-for-rete-sparql-worker" -o "$rdf" "$url"
+# Up to 10 retries (11 attempts), 10 seconds apart, on any failure. Each attempt
+# is a new curl run with -C -, so it resumes from the bytes already in the file.
+# (curl's own --retry does not: it fixes the resume offset once, at the start.)
+# -f fails on an HTTP error instead of saving the error page as the RDF file.
+max_retries=10
+attempt=0
+until curl -fL -A "download-rdf-for-rete-sparql-worker" \
+    -C - -o "$rdf" "$url"; do
+  attempt=$((attempt + 1))
+  if [ "$attempt" -gt "$max_retries" ]; then
+    die "download of $url failed after $((max_retries + 1)) attempts"
+  fi
+  echo "download failed; retrying in 10 seconds (retry $attempt of $max_retries)" >&2
+  sleep 10
+done
 
 echo "building $rete_name ($format)"
 node "$root/scripts/build-rete.mjs" "$rdf" "$format" "$rete"
