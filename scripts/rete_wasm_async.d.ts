@@ -10,6 +10,8 @@ export interface RemoteGraph {
 export interface ReteEngine {
   /** Initialize the wasm module. Pass the compiled WebAssembly.Module. */
   (init: { module_or_path: WebAssembly.Module }): Promise<unknown>;
+  /** Synchronous init from a compiled module: no promise is made. */
+  initSync(init: { module: WebAssembly.Module }): unknown;
   /** Open a remote .rete by URL. Only the header is read here. */
   reteOpenRemote(url: string): Promise<RemoteGraph>;
   /**
