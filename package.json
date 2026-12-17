@@ -5,7 +5,7 @@
   "scripts": {
     "copy-rete": "node scripts/copy-rete-wasm.mjs",
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "deploy": "wrangler deploy --compatibility-flags nodejs_compat --compatibility-flags handle_cross_request_promise_resolution",
     "test": "vitest run",
     "cf-typegen": "wrangler types --strict-vars=false"
   },

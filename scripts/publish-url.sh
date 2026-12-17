@@ -10,7 +10,18 @@
 #   --format <fmt>   ttl, nt, nq, trig, rdfxml, jsonld or yamlld. Inferred from
 #                    the URL's extension when omitted.
 #   --key <name>     R2 object name (default: the input's name with .rete).
+#
+# The input may be gzip (.gz), xz (.xz) or zstd (.zst) compressed; it is
+# decompressed after the download. The format is read from the name without the
+# compression extension, e.g. graph.ttl.gz is Turtle.
 #   --build-only     Download and build, then stop (no Cloudflare calls).
+#   --engine <e>     auto (default), native or wasm. auto uses the native rete
+#                    CLI when one is found (on PATH, or --rete-cli / RETE_CLI),
+#                    and the wasm engine otherwise. native fails if none is
+#                    found. The native CLI has no memory limit of the wasm engine,
+#                    so use it for large files. Install it with:
+#                    cargo install rete-cli --version 0.8.1 --locked
+#   --rete-cli <path> the rete binary to use for --engine native or auto.
 #
 # Needs: the vendored engine (run `npm run copy-rete -- <rete/docs>` first),
 # curl (7.75 or later, for --aws-sigv4), and, unless --build-only is given:
@@ -20,12 +31,14 @@
 #   wrangler logged in, or CLOUDFLARE_API_TOKEN, for the Worker deploy.
 set -euo pipefail
 
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
 die() { echo "publish-url: $*" >&2; exit 1; }
 
 [ $# -ge 1 ] || usage
+case "$1" in -h|--help) usage ;; esac
 url="$1"; shift
 format="" key="" bucket="" worker="" build_only=0
+engine="auto" rete_cli="${RETE_CLI:-}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -33,6 +46,8 @@ while [ $# -gt 0 ]; do
     --key) key="${2:-}"; shift 2 ;;
     --bucket) bucket="${2:-}"; shift 2 ;;
     --worker) worker="${2:-}"; shift 2 ;;
+    --engine) engine="${2:-}"; shift 2 ;;
+    --rete-cli) rete_cli="${2:-}"; shift 2 ;;
     --build-only) build_only=1; shift ;;
     -h|--help) usage ;;
     *) die "unknown argument: $1" ;;
@@ -48,8 +63,21 @@ path="${url%%[?#]*}"
 name="${path##*/}"
 [ -n "$name" ] || die "the URL has no file name to take the format from"
 
+# A compressed file (.gz, .xz, .zst) is decompressed after the download. The
+# format and the output name come from the name without that extension.
+base="$name"
+case "$name" in
+  *.gz) need=gzip; base="${name%.gz}" ;;
+  *.xz) need=xz; base="${name%.xz}" ;;
+  *.zst) need=zstd; base="${name%.zst}" ;;
+  *) need="" ;;
+esac
+if [ -n "$need" ]; then
+  command -v "$need" >/dev/null || die "$need is needed to read $name"
+fi
+
 if [ -z "$format" ]; then
-  case "${name##*.}" in
+  case "${base##*.}" in
     ttl|turtle) format=ttl ;;
     nt) format=nt ;;
     nq) format=nq ;;
@@ -81,7 +109,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/publish-url.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 rdf="$work/input"
-rete_name="${key:-${name%.*}.rete}"
+rete_name="${key:-${base%.*}.rete}"
 rete="$work/$rete_name"
 
 echo "downloading $url"
@@ -91,7 +119,7 @@ echo "downloading $url"
 # -f fails on an HTTP error instead of saving the error page as the RDF file.
 max_retries=10
 attempt=0
-until curl -fL -A "download-rdf-for-rete-sparql-worker" \
+until curl -fsSL -A "download-rdf-for-rete-sparql-worker" \
     -C - -o "$rdf" "$url"; do
   attempt=$((attempt + 1))
   if [ "$attempt" -gt "$max_retries" ]; then
@@ -101,8 +129,46 @@ until curl -fL -A "download-rdf-for-rete-sparql-worker" \
   sleep 10
 done
 
-echo "building $rete_name ($format)"
-node "$root/scripts/build-rete.mjs" "$rdf" "$format" "$rete"
+# Decide from the first bytes, not the name, whether the download is compressed.
+magic="$(head -c 4 "$rdf" | od -An -tx1 | tr -d ' \n')"
+case "$magic" in
+  1f8b*) decompress=gzip ;;
+  fd377a58*) decompress=xz ;;
+  28b52ffd) decompress=zstd ;;
+  *) decompress="" ;;
+esac
+if [ -n "$decompress" ]; then
+  echo "decompressing with $decompress"
+  command -v "$decompress" >/dev/null || die "$decompress is needed to read this download"
+  "$decompress" -dc "$rdf" > "$work/plain"
+  mv "$work/plain" "$rdf"
+fi
+
+# Pick the builder. The native rete CLI runs outside WebAssembly, so it is not
+# limited by the wasm memory that the in-Worker engine uses for large files.
+case "$engine" in
+  auto|native)
+    rete_bin="${rete_cli:-$(command -v rete || true)}"
+    if [ -z "$rete_bin" ] && [ "$engine" = native ]; then
+      die "no rete CLI found; install it with: cargo install rete-cli --version 0.8.1 --locked (or pass --rete-cli)"
+    fi
+    ;;
+  wasm) rete_bin="" ;;
+  *) die "--engine must be auto, native or wasm" ;;
+esac
+
+if [ -n "$rete_bin" ]; then
+  version="$("$rete_bin" --version 2>/dev/null || true)"
+  case "$version" in
+    *0.8.1*) ;;
+    *) echo "warning: $rete_bin is '$version'; the Worker reads files from rete 0.8.1" >&2 ;;
+  esac
+  echo "building $rete_name ($format) with the native rete CLI: $rete_bin"
+  "$rete_bin" build "$rdf" --format "$format" -o "$rete"
+else
+  echo "building $rete_name ($format) with the wasm engine"
+  node "$root/scripts/build-rete.mjs" "$rdf" "$format" "$rete"
+fi
 
 if [ "$build_only" -eq 1 ]; then
   # Keep the built file: the trap would delete the work directory.
@@ -125,7 +191,8 @@ curl -fsS \
 # The Worker reads the same object through the S3 endpoint, signing each read
 # with the same key pair, which it gets as secrets.
 echo "deploying worker $worker reading $endpoint/$bucket/$rete_name"
-(cd "$root" && npx wrangler deploy --name "$worker" --var "DATA_URL:$endpoint/$bucket/$rete_name")
+(cd "$root" && npx wrangler deploy --name "$worker" --var "DATA_URL:$endpoint/$bucket/$rete_name" \
+  --compatibility-flags nodejs_compat --compatibility-flags handle_cross_request_promise_resolution)
 printf '%s' "$R2_ACCESS_KEY_ID" | (cd "$root" && npx wrangler secret put R2_ACCESS_KEY_ID --name "$worker")
 printf '%s' "$R2_SECRET_ACCESS_KEY" | (cd "$root" && npx wrangler secret put R2_SECRET_ACCESS_KEY --name "$worker")
 echo "done"

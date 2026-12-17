@@ -3,6 +3,12 @@
   "name": "rete-cloudflare-webworker",
   "main": "src/index.ts",
   "compatibility_date": "2026-08-22",
+  // Deploys also pass handle_cross_request_promise_resolution on the command
+  // line (`wrangler deploy --compatibility-flags ...`). It is not here, because
+  // the test runner sets the opposite flag and the two conflict. The engine is
+  // kept resident across requests, and without that flag workerd drops a
+  // promise made in one request that settles in a later one ("This promise was
+  // created by a request that has since ended").
   "compatibility_flags": ["nodejs_compat"],
   "vars": {
     // URL of the .rete file to query. Replace this before deploying. Two forms:

@@ -177,7 +177,8 @@ jobs:
         run: |
           set -euo pipefail
           data_url="https://$CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com/$R2_BUCKET/$R2_KEY_RESOLVED"
-          npx wrangler deploy --name "$WORKER_NAME" --var "DATA_URL:$data_url"
+          npx wrangler deploy --name "$WORKER_NAME" --var "DATA_URL:$data_url" \
+            --compatibility-flags nodejs_compat --compatibility-flags handle_cross_request_promise_resolution
           # The Worker signs its reads with these; they are secrets, not vars.
           printf '%s' "$R2_ACCESS_KEY_ID" | npx wrangler secret put R2_ACCESS_KEY_ID --name "$WORKER_NAME"
           printf '%s' "$R2_SECRET_ACCESS_KEY" | npx wrangler secret put R2_SECRET_ACCESS_KEY --name "$WORKER_NAME"

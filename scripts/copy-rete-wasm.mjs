@@ -67,6 +67,17 @@ source = source.replace(
     };`,
 );
 
+// 4. The import object lists "env" three times (import1, import2 and import3,
+//    where import2 and import3 are aliases of import1). In an object literal the
+//    last key wins, so the result is the same, but esbuild warns on each
+//    duplicate. Keep one.
+const DUP_ENV = /"env": import1,\s*"env": import2,\s*"env": import3,/;
+if (source.match(DUP_ENV)?.length !== 1 || !source.includes("const import2 = import1;")) {
+  console.error('Expected the duplicate "env" import keys and their aliases. Update this script.');
+  process.exit(1);
+}
+source = source.replace(DUP_ENV, '"env": import1,');
+
 await writeFile(new URL("rete_wasm_async.js", vendor), `${source}\nexport default wasm_bindgen;\n`);
 await copyFile(wasm, new URL("rete_wasm_bg.wasm", vendor));
 await copyFile(
