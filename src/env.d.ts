@@ -4,4 +4,7 @@
 interface Env {
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
+  // Optional JSON query limits, e.g. {"maxFetchBytes":134217728}. Unset uses
+  // DEFAULT_LIMITS in src/store.ts.
+  QUERY_LIMITS?: string;
 }

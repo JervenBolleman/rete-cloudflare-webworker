@@ -263,3 +263,21 @@ describe("signed reads from R2", () => {
     );
   });
 });
+
+describe("query limits", () => {
+  it("refuses a query that exceeds the rows-held limit, and the next query still works", async () => {
+    const over = await callWorker(
+      sparqlGet("SELECT ?name WHERE { ?s <https://schema.org/name> ?name }"),
+      { QUERY_LIMITS: '{"maxRowsHeld":1}' },
+    );
+    expect(over.status).toBe(502);
+    expect(await text(over)).toMatch(/^Query failed: /);
+
+    const after = await callWorker(
+      sparqlGet("SELECT ?name WHERE { ?s <https://schema.org/name> ?name } ORDER BY ?name"),
+    );
+    expect(after.status).toBe(200);
+    const body = await after.json<{ results: { bindings: { name: { value: string } }[] } }>();
+    expect(body.results.bindings.map((b) => b.name.value)).toEqual(["Alice", "Bob"]);
+  });
+});

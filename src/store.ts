@@ -38,7 +38,21 @@ async function openGraph(url: string): Promise<RemoteGraph> {
 export interface Source {
   url: string;
   credentials?: S3Credentials;
+  // JSON query limits (see DEFAULT_LIMITS). Overrides the defaults.
+  limits?: string;
 }
+
+// Each query is capped, so an over-large query returns an error instead of
+// exhausting the Worker's CPU time or its 128 MB memory. A Worker killed for
+// resources takes its request's promises with it, and later requests on that
+// isolate then fail with "This promise was created by a request that has since
+// ended". The caps: rows held during a query, bytes fetched from the file (the
+// engine keeps what it reads in memory), and wall-clock milliseconds.
+export const DEFAULT_LIMITS = JSON.stringify({
+  maxRowsHeld: 1_000_000,
+  maxFetchBytes: 64 * 1024 * 1024,
+  timeoutMs: 20_000,
+});
 
 // The glue reads ranges through the fetch we give it (see
 // scripts/copy-rete-wasm.mjs). Signing happens in that fetch, so the engine
@@ -63,5 +77,5 @@ function signingFetch(credentials: S3Credentials) {
 export async function runQuery(source: Source, query: string): Promise<string> {
   engine.setFetch(source.credentials ? signingFetch(source.credentials) : undefined);
   const graph = await openGraph(source.url);
-  return engine.reteQueryRemote(graph, query, "json", false, false);
+  return engine.reteQueryRemote(graph, query, "json", false, false, source.limits ?? DEFAULT_LIMITS);
 }

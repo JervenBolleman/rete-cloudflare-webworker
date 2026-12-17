@@ -6,10 +6,11 @@ import { acceptsHtml, editorPage } from "./editor-page";
 // requests, so it needs no public URL. Without them, DATA_URL must be public.
 function sourceFrom(env: Env): Source {
   const { R2_ACCESS_KEY_ID: accessKeyId, R2_SECRET_ACCESS_KEY: secretAccessKey } = env;
+  const limits = env.QUERY_LIMITS || undefined;
   if (accessKeyId && secretAccessKey) {
-    return { url: env.DATA_URL, credentials: { accessKeyId, secretAccessKey } };
+    return { url: env.DATA_URL, credentials: { accessKeyId, secretAccessKey }, limits };
   }
-  return { url: env.DATA_URL };
+  return { url: env.DATA_URL, limits };
 }
 
 const CORS_HEADERS = {
