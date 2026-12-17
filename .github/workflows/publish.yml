@@ -39,7 +39,7 @@ on:
         description: "rete release to build with (a tag of caviri/rete). Pinned by default; the vendored engine comes from its docs/ directory."
         type: string
         required: false
-        default: "v0.7.8"
+        default: "v0.8.1"
       rdf-file:
         description: "Path to the RDF file in the calling repository, relative to its root."
         type: string

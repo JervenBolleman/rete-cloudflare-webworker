@@ -24,6 +24,8 @@ export interface ReteEngine {
     format: string,
     reasoned: boolean,
     unionDefault: boolean,
+    /** Optional JSON of query limits (maxRowsHeld, maxFetchBytes, timeoutMs). */
+    limits?: string,
   ): Promise<string>;
   /** Build a .rete image from RDF text, in memory. No network. */
   build(text: string, format: string): Uint8Array;

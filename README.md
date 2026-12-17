@@ -27,10 +27,15 @@ repository's `docs/` directory into `src/vendor/`, with two changes:
 npm install
 ```
 
-You need a rete checkout. The script defaults to `../rete/docs`, so with
-`~/git/rete` present nothing else is needed. Pass another `docs/` directory as
-an argument to `scripts/copy-rete-wasm.mjs` to use a different checkout. The
-vendored files are gitignored. `dev`, `test` and `deploy` run the copy first.
+You need a rete checkout of the release you want, for example the `v0.8.1`
+tag. Vendor its engine with the path to its `docs/` directory:
+
+```sh
+npm run copy-rete -- /path/to/rete/docs
+```
+
+The path is required, so the engine is always one you chose. Run the copy again
+after a rete upgrade. The vendored files are gitignored.
 
 ## Configure
 
@@ -96,7 +101,7 @@ Inputs:
 |---|---|---|---|
 | `worker-repository` | yes | | `owner/name` of this repository, to check out the Worker |
 | `worker-ref` | no | `main` | branch, tag or commit of the Worker to deploy |
-| `rete-ref` | no | `v0.7.8` | rete release tag; the engine is vendored from its `docs/` |
+| `rete-ref` | no | `v0.8.1` | rete release tag; the engine is vendored from its `docs/` |
 | `rdf-file` | yes | | RDF file in the calling repository |
 | `rdf-format` | yes | | `ttl`, `nt`, `nq`, `trig`, `rdfxml`, `jsonld` or `yamlld` |
 | `r2-bucket` | yes | | R2 bucket for the `.rete` file |
@@ -154,6 +159,12 @@ Range requests are counted at the range server, one per `206` response.
 | `rdfs:subClassOf` count | 0.23 s | 2 | — |
 | `GROUP BY` type, top 5 | 0.23 s | 1 | — |
 | `CONSTRUCT` 100 triples | 0.03 s | 0 | — |
+
+Upgraded to rete 0.8.1, the ChEBI file was rebuilt (210.8 MB `.rete`, up from
+208.2 MB with 0.7.8). The range-request counts are unchanged: COUNT 12 cold and
+0 warm, label search 52 cold, subClassOf 2. The tables above were measured on
+0.7.8. The six concurrent queries on the 0.8.1 build returned valid JSON with
+the expected row counts; their total time was not recorded.
 
 Six concurrent label queries on each large file returned valid JSON with the
 expected row counts. Their timing was not recorded, because the run stopped

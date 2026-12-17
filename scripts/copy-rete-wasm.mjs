@@ -6,16 +6,19 @@
 // on an async fetch(). That build is the prebuilt one in the rete repository's
 // docs/ directory, produced by scripts/build_playground.py there.
 //
-// Usage: node scripts/copy-rete-wasm.mjs [path/to/rete/docs]
-// Default: ../rete/docs next to this project (a symlink to the rete checkout
-// works). Run before dev, test and deploy (see package.json).
+// Usage: node scripts/copy-rete-wasm.mjs <path/to/rete/docs>
+// Give the path explicitly, and check out the rete release you mean (for
+// example the v0.8.1 tag), since the engine is what the Worker runs. Run it
+// before dev, test and deploy.
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 
-const docs = new URL(
-  `${process.argv[2] ?? "../rete/docs"}/`,
-  new URL("../", import.meta.url),
-);
+const argument = process.argv[2];
+if (!argument) {
+  console.error("usage: node scripts/copy-rete-wasm.mjs <path/to/rete/docs>");
+  process.exit(2);
+}
+const docs = new URL(`${argument.replace(/\/$/, "")}/`, `file://${process.cwd()}/`);
 const glue = new URL("rete_wasm_async.js", docs);
 const wasm = new URL("rete_wasm_async.wasm", docs);
 if (!existsSync(glue) || !existsSync(wasm)) {
