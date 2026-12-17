@@ -29,13 +29,14 @@ if (!existsSync(glue) || !existsSync(wasm)) {
 const vendor = new URL("../src/vendor/", import.meta.url);
 await mkdir(vendor, { recursive: true });
 
-// Two changes to the glue, both needed in a Worker:
+// Changes to the glue, all needed in a Worker:
 //
 // 1. Range reads ask for cache: 'default' outside WebKit. workerd rejects that
 //    mode ("Unsupported cache mode: default"). The Worker has no browser HTTP
 //    cache to respect, so 'no-store' is the right mode here.
 // 2. The glue is a classic script that assigns `let wasm_bindgen`. Export it so
 //    a module can import it.
+// 3. Range reads go through a replaceable fetch (setFetch), see below.
 const CACHE_MODE = "cache: __reteNoStore ? 'no-store' : 'default'";
 let source = await readFile(glue, "utf8");
 const occurrences = source.split(CACHE_MODE).length - 1;
@@ -44,6 +45,28 @@ if (occurrences !== 1) {
   process.exit(1);
 }
 source = source.replace(CACHE_MODE, "cache: 'no-store'");
+
+// 3. Range reads go through a replaceable fetch, so the Worker can sign its
+//    requests for R2's S3 API (see src/store.ts). The glue calls fetch(url, ...)
+//    at four sites: range reads, the header read, and HEAD. Each goes through
+//    __reteFetch, which defaults to the global fetch.
+const FETCH_SITE = /([ (])fetch\(url,/g;
+const OPENER = "let wasm_bindgen = (function(exports) {";
+const sites = source.match(FETCH_SITE)?.length ?? 0;
+if (sites !== 4 || source.split(OPENER).length - 1 !== 1) {
+  console.error(`Expected four fetch(url, ...) sites and one module opener, found ${sites}. Update this script.`);
+  process.exit(1);
+}
+source = source.replace(FETCH_SITE, "$1__reteFetch(url,");
+source = source.replace(
+  OPENER,
+  `${OPENER}
+    let __reteFetch = (input, init) => fetch(input, init);
+    exports.setFetch = function (f) {
+        __reteFetch = f || ((input, init) => fetch(input, init));
+    };`,
+);
+
 await writeFile(new URL("rete_wasm_async.js", vendor), `${source}\nexport default wasm_bindgen;\n`);
 await copyFile(wasm, new URL("rete_wasm_bg.wasm", vendor));
 await copyFile(

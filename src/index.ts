@@ -1,6 +1,16 @@
-import { runQuery } from "./store";
+import { runQuery, type Source } from "./store";
 import { answer } from "./results";
 import { acceptsHtml, editorPage } from "./editor-page";
+
+// With R2 credentials set, the .rete is read from R2's S3 endpoint with signed
+// requests, so it needs no public URL. Without them, DATA_URL must be public.
+function sourceFrom(env: Env): Source {
+  const { R2_ACCESS_KEY_ID: accessKeyId, R2_SECRET_ACCESS_KEY: secretAccessKey } = env;
+  if (accessKeyId && secretAccessKey) {
+    return { url: env.DATA_URL, credentials: { accessKeyId, secretAccessKey } };
+  }
+  return { url: env.DATA_URL };
+}
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -73,11 +83,12 @@ const handler: ExportedHandler<Env> = {
     if (!env.DATA_URL) {
       return new Response("DATA_URL is not set.\n", { status: 500, headers: CORS_HEADERS });
     }
+    const source = sourceFrom(env);
 
     let result;
     try {
       result = await answer(
-        (sparql) => runQuery(env.DATA_URL, sparql),
+        (sparql) => runQuery(source, sparql),
         query,
         request.headers.get("Accept"),
       );

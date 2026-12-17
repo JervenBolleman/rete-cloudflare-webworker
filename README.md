@@ -39,10 +39,20 @@ after a rete upgrade. The vendored files are gitignored.
 
 ## Configure
 
-Set `DATA_URL` in `wrangler.jsonc` to the public URL of a `.rete` file. The host
-must answer `Range` requests with `206 Partial Content`. S3, Cloudflare R2 and
-GitHub Pages do. A host that ignores ranges returns the whole file on every
-read, and the endpoint cannot run a query on it efficiently.
+Set `DATA_URL` in `wrangler.jsonc` to where the `.rete` file lives. Two ways:
+
+- **R2, read with the S3 API (no public bucket needed).** Set `DATA_URL` to
+  `https://<account>.r2.cloudflarestorage.com/<bucket>/<key>` and set two
+  secrets, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, from an R2 API token
+  (`wrangler secret put R2_ACCESS_KEY_ID`, and the same for the secret). The
+  Worker signs each range read with SigV4. `scripts/publish-url.sh` does this
+  for you.
+- **A public URL.** The host must answer `Range` requests with
+  `206 Partial Content`. GitHub Pages and a public R2 domain do. Leave the
+  secrets unset.
+
+A host that ignores ranges returns the whole file on every read, and the
+endpoint cannot run a query on it efficiently.
 
 Build the file with the rete CLI (`rete build dump.ttl -o graph.rete`).
 
@@ -75,7 +85,8 @@ graphs inside the file and has no dataset override yet.
 `.github/workflows/publish.yml` is a reusable workflow that does the whole
 pipeline in one job: it checks out the calling repository's RDF file, runs the
 Worker's tests, builds a `.rete` file with the pinned rete release, uploads it
-to an R2 bucket, and deploys the Worker with `DATA_URL` pointing at it.
+to an R2 bucket, and deploys the Worker to read it through R2's S3 API. The
+bucket does not need to be public: the Worker signs its reads.
 
 Call it from another repository:
 
@@ -88,11 +99,12 @@ jobs:
       rdf-file: data/graph.ttl
       rdf-format: ttl
       r2-bucket: my-rete-data
-      public-data-url: https://pub-0123456789abcdef.r2.dev/graph.rete
       worker-name: my-sparql-endpoint
     secrets:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 ```
 
 Inputs:
@@ -106,13 +118,19 @@ Inputs:
 | `rdf-format` | yes | | `ttl`, `nt`, `nq`, `trig`, `rdfxml`, `jsonld` or `yamlld` |
 | `r2-bucket` | yes | | R2 bucket for the `.rete` file |
 | `r2-key` | no | file name with `.rete` | object name in the bucket |
-| `public-data-url` | yes | | public URL of the uploaded file; the Worker reads it |
 | `worker-name` | yes | | name of the Worker to deploy |
 | `deploy` | no | `true` | set `false` to build and upload only |
 
-Secrets: `CLOUDFLARE_API_TOKEN` needs R2 object read and write and Workers
-script edit on the account. `CLOUDFLARE_ACCOUNT_ID` is the account. The bucket
-must allow public reads at `public-data-url`, and must answer `Range` requests.
+Secrets:
+
+- `CLOUDFLARE_API_TOKEN`: Workers script edit and R2 object read on the account,
+  for the deploy and its secrets.
+- `CLOUDFLARE_ACCOUNT_ID`: the account. It forms the R2 S3 endpoint.
+- `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`: an R2 API token with object read
+  and write on the bucket. The upload uses it, and the Worker is given the same
+  pair as secrets to sign its reads.
+
+The job timeout is 360 minutes, the maximum for a GitHub-hosted runner.
 
 Limits of the workflow:
 

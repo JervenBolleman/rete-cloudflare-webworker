@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Download an RDF file from a URL, build a .rete from it, upload the .rete to
-# R2 and deploy the Worker to read it. The same steps as the publish workflow,
-# for one run from a shell.
+# an R2 bucket and deploy the Worker to read it through R2's S3 API. The Worker
+# signs its range reads, so the bucket does not need to be public.
 #
 # Usage:
-#   scripts/publish-url.sh <rdf-url> --bucket <r2-bucket> --worker <name> \
-#     --public-url <url-where-the-rete-is-served> [options]
+#   scripts/publish-url.sh <rdf-url> --bucket <r2-bucket> --worker <name> [options]
 #
 # Options:
 #   --format <fmt>   ttl, nt, nq, trig, rdfxml, jsonld or yamlld. Inferred from
@@ -14,16 +13,19 @@
 #   --build-only     Download and build, then stop (no Cloudflare calls).
 #
 # Needs: the vendored engine (run `npm run copy-rete -- <rete/docs>` first),
-# curl, and wrangler logged in (or CLOUDFLARE_API_TOKEN and
-# CLOUDFLARE_ACCOUNT_ID set) unless --build-only is given.
+# curl (7.75 or later, for --aws-sigv4), and, unless --build-only is given:
+#   R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY  R2 API token for the S3 API. The
+#                                           Worker gets the same pair as secrets.
+#   CLOUDFLARE_ACCOUNT_ID                   the account that owns the bucket
+#   wrangler logged in, or CLOUDFLARE_API_TOKEN, for the Worker deploy.
 set -euo pipefail
 
-usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 die() { echo "publish-url: $*" >&2; exit 1; }
 
 [ $# -ge 1 ] || usage
 url="$1"; shift
-format="" key="" bucket="" worker="" public_url="" build_only=0
+format="" key="" bucket="" worker="" build_only=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -31,7 +33,6 @@ while [ $# -gt 0 ]; do
     --key) key="${2:-}"; shift 2 ;;
     --bucket) bucket="${2:-}"; shift 2 ;;
     --worker) worker="${2:-}"; shift 2 ;;
-    --public-url) public_url="${2:-}"; shift 2 ;;
     --build-only) build_only=1; shift ;;
     -h|--help) usage ;;
     *) die "unknown argument: $1" ;;
@@ -67,11 +68,9 @@ esac
 if [ "$build_only" -eq 0 ]; then
   [ -n "$bucket" ] || die "--bucket is required"
   [ -n "$worker" ] || die "--worker is required"
-  [ -n "$public_url" ] || die "--public-url is required"
-  host="$(python3 -c 'import sys,urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname or "")' "$public_url")"
-  if [ -z "$host" ] || [ "$host" = "example.com" ] || [ "$host" = "www.example.com" ]; then
-    die "--public-url must be where the .rete is served, not '$public_url'"
-  fi
+  [ -n "${R2_ACCESS_KEY_ID:-}" ] || die "R2_ACCESS_KEY_ID is not set"
+  [ -n "${R2_SECRET_ACCESS_KEY:-}" ] || die "R2_SECRET_ACCESS_KEY is not set"
+  [ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] || die "CLOUDFLARE_ACCOUNT_ID is not set"
 fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -86,7 +85,7 @@ rete_name="${key:-${name%.*}.rete}"
 rete="$work/$rete_name"
 
 echo "downloading $url"
-curl -fsSL --max-time 3600 -A "download-rdf-for-rete-sparql-worker" -o "$rdf" "$url"
+curl -fsSL -A "download-rdf-for-rete-sparql-worker" -o "$rdf" "$url"
 
 echo "building $rete_name ($format)"
 node "$root/scripts/build-rete.mjs" "$rdf" "$format" "$rete"
@@ -99,9 +98,20 @@ if [ "$build_only" -eq 1 ]; then
   exit 0
 fi
 
-echo "uploading to R2 object $bucket/$rete_name"
-(cd "$root" && npx wrangler r2 object put "$bucket/$rete_name" --file "$rete" --remote)
+# Upload through R2's S3-compatible API with a SigV4-signed PUT.
+endpoint="https://$CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com"
+echo "uploading to R2 object $bucket/$rete_name via $endpoint"
+curl -fsS \
+  --aws-sigv4 "aws:amz:auto:s3" \
+  --user "$R2_ACCESS_KEY_ID:$R2_SECRET_ACCESS_KEY" \
+  -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+  -T "$rete" \
+  "$endpoint/$bucket/$rete_name"
 
-echo "deploying worker $worker reading $public_url"
-(cd "$root" && npx wrangler deploy --name "$worker" --var "DATA_URL:$public_url")
+# The Worker reads the same object through the S3 endpoint, signing each read
+# with the same key pair, which it gets as secrets.
+echo "deploying worker $worker reading $endpoint/$bucket/$rete_name"
+(cd "$root" && npx wrangler deploy --name "$worker" --var "DATA_URL:$endpoint/$bucket/$rete_name")
+printf '%s' "$R2_ACCESS_KEY_ID" | (cd "$root" && npx wrangler secret put R2_ACCESS_KEY_ID --name "$worker")
+printf '%s' "$R2_SECRET_ACCESS_KEY" | (cd "$root" && npx wrangler secret put R2_SECRET_ACCESS_KEY --name "$worker")
 echo "done"

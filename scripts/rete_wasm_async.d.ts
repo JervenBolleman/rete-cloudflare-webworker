@@ -29,6 +29,11 @@ export interface ReteEngine {
   ): Promise<string>;
   /** Build a .rete image from RDF text, in memory. No network. */
   build(text: string, format: string): Uint8Array;
+  /**
+   * Replace the fetch used for range reads (for signing requests). Pass
+   * undefined to go back to the global fetch.
+   */
+  setFetch(fetch?: (input: string, init?: RequestInit) => Promise<Response>): void;
 }
 
 declare const wasm_bindgen: ReteEngine;

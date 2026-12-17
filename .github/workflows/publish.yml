@@ -1,5 +1,6 @@
 # Reusable workflow: build a .rete file from an RDF file in the calling
-# repository, upload it to Cloudflare R2, and deploy a SPARQL endpoint over it.
+# repository, upload it to Cloudflare R2, and deploy a SPARQL endpoint that
+# reads it through R2's S3 API.
 #
 # Call it from another repository's workflow, for example:
 #
@@ -11,15 +12,18 @@
 #         rdf-file: data/graph.ttl
 #         rdf-format: ttl
 #         r2-bucket: my-rete-data
-#         public-data-url: https://pub-0123456789abcdef.r2.dev/graph.rete
 #         worker-name: my-sparql-endpoint
 #       secrets:
 #         CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 #         CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+#         R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+#         R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 #
-# The API token needs R2 object read and write, and Workers Scripts edit, on
-# the account. The R2 bucket must allow public reads at public-data-url. A
-# bucket served over its r2.dev or custom domain answers Range requests.
+# CLOUDFLARE_API_TOKEN needs Workers Scripts edit and R2 object read on the
+# account (for the deploy and its secrets). R2_ACCESS_KEY_ID and
+# R2_SECRET_ACCESS_KEY are an R2 API token with object read and write on the
+# bucket: the upload uses them, and the Worker signs its reads with them. The
+# bucket does not need to be public.
 
 name: Publish a .rete file and deploy its SPARQL endpoint
 
@@ -49,7 +53,7 @@ on:
         type: string
         required: true
       r2-bucket:
-        description: "Cloudflare R2 bucket to upload the .rete file to."
+        description: "Cloudflare R2 bucket to upload the .rete file to. The Worker reads it from here through the S3 API."
         type: string
         required: true
       r2-key:
@@ -57,10 +61,6 @@ on:
         type: string
         required: false
         default: ""
-      public-data-url:
-        description: "Public URL of the uploaded .rete file. The Worker reads its DATA_URL from here, so it must serve Range requests."
-        type: string
-        required: true
       worker-name:
         description: "Name of the Cloudflare Worker to deploy."
         type: string
@@ -75,6 +75,10 @@ on:
         required: true
       CLOUDFLARE_ACCOUNT_ID:
         required: true
+      R2_ACCESS_KEY_ID:
+        required: true
+      R2_SECRET_ACCESS_KEY:
+        required: true
 
 permissions:
   contents: read
@@ -82,15 +86,16 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 360
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       RDF_FILE: ${{ inputs.rdf-file }}
       RDF_FORMAT: ${{ inputs.rdf-format }}
       R2_BUCKET: ${{ inputs.r2-bucket }}
       R2_KEY: ${{ inputs.r2-key }}
-      PUBLIC_DATA_URL: ${{ inputs.public-data-url }}
       WORKER_NAME: ${{ inputs.worker-name }}
     steps:
       - name: Check out the calling repository (the RDF file)
@@ -138,11 +143,6 @@ jobs:
           set -euo pipefail
           key="${R2_KEY:-$(basename "$RDF_FILE" | sed -E 's/\.[^.]+$//').rete}"
           echo "R2_KEY_RESOLVED=$key" >> "$GITHUB_ENV"
-          host="$(python3 -c 'import sys,urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname or "")' "$PUBLIC_DATA_URL")"
-          if [ -z "$host" ] || [ "$host" = "example.com" ] || [ "$host" = "www.example.com" ]; then
-            echo "::error::public-data-url must be the public URL of the uploaded file, not '$PUBLIC_DATA_URL'" >&2
-            exit 1
-          fi
           if [ ! -f "caller/$RDF_FILE" ]; then
             echo "::error::rdf-file 'caller/$RDF_FILE' does not exist" >&2
             exit 1
@@ -159,11 +159,16 @@ jobs:
           node scripts/build-rete.mjs "$GITHUB_WORKSPACE/caller/$RDF_FILE" "$RDF_FORMAT" "$RUNNER_TEMP/rete-out/$R2_KEY_RESOLVED" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "RETE_FILE=$RUNNER_TEMP/rete-out/$R2_KEY_RESOLVED" >> "$GITHUB_ENV"
 
-      - name: Upload the .rete file to R2
+      - name: Upload the .rete file to R2 (S3 API)
         working-directory: worker
         run: |
           set -euo pipefail
-          npx wrangler r2 object put "$R2_BUCKET/$R2_KEY_RESOLVED" --file "$RETE_FILE" --remote
+          # A SigV4-signed PUT with the R2 token, not the Cloudflare API token.
+          curl -fsS --aws-sigv4 "aws:amz:auto:s3" \
+            --user "$R2_ACCESS_KEY_ID:$R2_SECRET_ACCESS_KEY" \
+            -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+            -T "$RETE_FILE" \
+            "https://$CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com/$R2_BUCKET/$R2_KEY_RESOLVED"
           echo "Uploaded $R2_BUCKET/$R2_KEY_RESOLVED ($(stat -c %s "$RETE_FILE") bytes)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Deploy the Worker
@@ -171,9 +176,13 @@ jobs:
         working-directory: worker
         run: |
           set -euo pipefail
-          npx wrangler deploy --name "$WORKER_NAME" --var "DATA_URL:$PUBLIC_DATA_URL"
+          data_url="https://$CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com/$R2_BUCKET/$R2_KEY_RESOLVED"
+          npx wrangler deploy --name "$WORKER_NAME" --var "DATA_URL:$data_url"
+          # The Worker signs its reads with these; they are secrets, not vars.
+          printf '%s' "$R2_ACCESS_KEY_ID" | npx wrangler secret put R2_ACCESS_KEY_ID --name "$WORKER_NAME"
+          printf '%s' "$R2_SECRET_ACCESS_KEY" | npx wrangler secret put R2_SECRET_ACCESS_KEY --name "$WORKER_NAME"
           {
             echo "### Deployed"
             echo ""
-            echo "Worker \`$WORKER_NAME\` reads \`$PUBLIC_DATA_URL\`."
+            echo "Worker \`$WORKER_NAME\` reads \`$data_url\` with signed S3 requests."
           } >> "$GITHUB_STEP_SUMMARY"

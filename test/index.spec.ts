@@ -12,10 +12,15 @@ const NTRIPLES = `<https://example.org/alice> <https://schema.org/name> "Alice" 
 const ORIGIN = "https://data.example";
 const PATH = "/graph.rete";
 const DATA_URL = `${ORIGIN}${PATH}`;
+// The same file behind R2's S3 endpoint, read with signed requests.
+const S3_URL = "https://acct.r2.cloudflarestorage.com/bucket/graph.rete";
+const R2_KEY_ID = "TESTKEYID";
 
 // Range requests the fixture has answered, so a test can tell whether a query
 // read the file or was served from the resident graph.
 let rangeRequests = 0;
+// The Authorization header of the last request for the S3 URL.
+let lastS3Authorization: string | null = null;
 
 beforeAll(async () => {
   // A real .rete image, built by the rete engine itself.
@@ -28,10 +33,14 @@ beforeAll(async () => {
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = input instanceof Request ? input.url : String(input);
-    if (!url.startsWith(DATA_URL)) {
+    if (!url.startsWith(DATA_URL) && !url.startsWith(S3_URL)) {
       return realFetch(input, init);
     }
-    const range = new Headers(init?.headers).get("range");
+    const headers = new Headers(init?.headers);
+    if (url.startsWith(S3_URL)) {
+      lastS3Authorization = headers.get("authorization");
+    }
+    const range = headers.get("range");
     if (range === null) {
       return new Response(bytes, { headers: { "content-length": String(bytes.length) } });
     }
@@ -55,8 +64,13 @@ async function text(response: Response): Promise<string> {
   return new TextDecoder().decode(await response.arrayBuffer());
 }
 
-async function callWorker(request: Request): Promise<Response> {
-  const env = { DATA_URL, PUBLIC_ENDPOINT_URL: "", EDITOR_CSS_URL: "" } as unknown as Env;
+async function callWorker(request: Request, extra: Partial<Env> = {}): Promise<Response> {
+  const env = {
+    DATA_URL,
+    PUBLIC_ENDPOINT_URL: "",
+    EDITOR_CSS_URL: "",
+    ...extra,
+  } as unknown as Env;
   const incoming = new Request<unknown, IncomingRequestCfProperties>(request);
   const ctx = createExecutionContext();
   const response = await worker.fetch!(incoming, env, ctx);
@@ -224,5 +238,28 @@ describe("rete SPARQL worker", () => {
 
     expect(response.status).toBe(200);
     expect(rangeRequests).toBe(before);
+  });
+});
+
+describe("signed reads from R2", () => {
+  it("signs every range read with the R2 credentials", async () => {
+    const before = rangeRequests;
+    const response = await callWorker(
+      sparqlGet("SELECT ?name WHERE { ?s <https://schema.org/name> ?name } ORDER BY ?name"),
+      { DATA_URL: S3_URL, R2_ACCESS_KEY_ID: R2_KEY_ID, R2_SECRET_ACCESS_KEY: "TESTSECRET" },
+    );
+
+    expect(response.status).toBe(200);
+    const body = await response.json<{
+      results: { bindings: { name: { value: string } }[] };
+    }>();
+    expect(body.results.bindings.map((b) => b.name.value)).toEqual(["Alice", "Bob"]);
+    expect(rangeRequests).toBeGreaterThan(before);
+    expect(lastS3Authorization).toMatch(
+      new RegExp(
+        `^AWS4-HMAC-SHA256 Credential=${R2_KEY_ID}/\\d{8}/auto/s3/aws4_request, ` +
+          `SignedHeaders=[^,]*range[^,]*, Signature=[0-9a-f]{64}$`,
+      ),
+    );
   });
 });
