@@ -61,8 +61,14 @@ Build the file with the rete CLI (`rete build dump.ttl -o graph.rete`).
 ```sh
 npm run dev      # http://localhost:8787/sparql/ (the editor), ?query=... for the endpoint
 npm test         # runs inside workerd
-npm run deploy
+npm run deploy   # wrangler.jsonc: refuses while its DATA_URL is the placeholder
+npm run deploy -- -c workers/tess.jsonc   # the TESS Worker (tess-sparql)
 ```
+
+`npm run deploy` adds the compatibility flags the Worker needs. A `DATA_URL`
+that contains `ACCOUNT_ID` takes the account from `CLOUDFLARE_ACCOUNT_ID`.
+The R2 secrets (`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`) are set separately
+with `wrangler secret put`, once per Worker.
 
 ## Endpoint
 

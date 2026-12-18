@@ -14,6 +14,7 @@
 # The input may be gzip (.gz), xz (.xz) or zstd (.zst) compressed; it is
 # decompressed after the download. The format is read from the name without the
 # compression extension, e.g. graph.ttl.gz is Turtle.
+#   --force          Build and upload even when the download is unchanged.
 #   --build-only     Download and build, then stop (no Cloudflare calls).
 #   --engine <e>     auto (default), native or wasm. auto uses the native rete
 #                    CLI when one is found (on PATH, or --rete-cli / RETE_CLI),
@@ -23,21 +24,27 @@
 #                    cargo install rete-cli --version 0.8.1 --locked
 #   --rete-cli <path> the rete binary to use for --engine native or auto.
 #
+# Unless --force is given, the upload is skipped when the download (after
+# decompression) matches the digest stored with the object from the last upload.
+#
 # Needs: the vendored engine (run `npm run copy-rete -- <rete/docs>` first),
-# curl (7.75 or later, for --aws-sigv4), and, unless --build-only is given:
+# python3, and, unless --build-only is given:
 #   R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY  R2 API token for the S3 API. The
 #                                           Worker gets the same pair as secrets.
 #   CLOUDFLARE_ACCOUNT_ID                   the account that owns the bucket
 #   wrangler logged in, or CLOUDFLARE_API_TOKEN, for the Worker deploy.
 set -euo pipefail
 
+root="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=lib/r2.sh
+source "$root/scripts/lib/r2.sh"
+
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
-die() { echo "publish-url: $*" >&2; exit 1; }
 
 [ $# -ge 1 ] || usage
 case "$1" in -h|--help) usage ;; esac
 url="$1"; shift
-format="" key="" bucket="" worker="" build_only=0
+format="" key="" bucket="" worker="" build_only=0 force=0
 engine="auto" rete_cli="${RETE_CLI:-}"
 
 while [ $# -gt 0 ]; do
@@ -49,6 +56,7 @@ while [ $# -gt 0 ]; do
     --engine) engine="${2:-}"; shift 2 ;;
     --rete-cli) rete_cli="${2:-}"; shift 2 ;;
     --build-only) build_only=1; shift ;;
+    --force) force=1; shift ;;
     -h|--help) usage ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -96,12 +104,10 @@ esac
 if [ "$build_only" -eq 0 ]; then
   [ -n "$bucket" ] || die "--bucket is required"
   [ -n "$worker" ] || die "--worker is required"
-  [ -n "${R2_ACCESS_KEY_ID:-}" ] || die "R2_ACCESS_KEY_ID is not set"
-  [ -n "${R2_SECRET_ACCESS_KEY:-}" ] || die "R2_SECRET_ACCESS_KEY is not set"
-  [ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] || die "CLOUDFLARE_ACCOUNT_ID is not set"
+  r2_check_bucket "$bucket"
+  r2_check_credentials
 fi
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$root/src/vendor/rete_wasm_async.js" ] || \
   die "the rete engine is not vendored; run: npm run copy-rete -- <rete/docs>"
 
@@ -113,21 +119,7 @@ rete_name="${key:-${base%.*}.rete}"
 rete="$work/$rete_name"
 
 echo "downloading $url"
-# Up to 10 retries (11 attempts), 10 seconds apart, on any failure. Each attempt
-# is a new curl run with -C -, so it resumes from the bytes already in the file.
-# (curl's own --retry does not: it fixes the resume offset once, at the start.)
-# -f fails on an HTTP error instead of saving the error page as the RDF file.
-max_retries=10
-attempt=0
-until curl -fsSL -A "download-rdf-for-rete-sparql-worker" \
-    -C - -o "$rdf" "$url"; do
-  attempt=$((attempt + 1))
-  if [ "$attempt" -gt "$max_retries" ]; then
-    die "download of $url failed after $((max_retries + 1)) attempts"
-  fi
-  echo "download failed; retrying in 10 seconds (retry $attempt of $max_retries)" >&2
-  sleep 10
-done
+download_retry "$rdf" "$url"
 
 # Decide from the first bytes, not the name, whether the download is compressed.
 magic="$(head -c 4 "$rdf" | od -An -tx1 | tr -d ' \n')"
@@ -142,6 +134,20 @@ if [ -n "$decompress" ]; then
   command -v "$decompress" >/dev/null || die "$decompress is needed to read this download"
   "$decompress" -dc "$rdf" > "$work/plain"
   mv "$work/plain" "$rdf"
+fi
+
+# The digest identifies the input (and the format) for the change check.
+digest="$({ echo "$format"; sha256sum "$rdf" | cut -d' ' -f1; } | sha256sum | cut -d' ' -f1)"
+# R2_ENDPOINT overrides the endpoint, for testing only.
+endpoint="$(r2_endpoint)"
+
+# Skip the build and the upload when the stored object was built from this input.
+if [ "$build_only" -eq 0 ] && [ "$force" -eq 0 ]; then
+  stored="$(r2_stored_digest "$endpoint" "$bucket/$rete_name")"
+  if [ -n "$stored" ] && [ "$stored" = "$digest" ]; then
+    echo "unchanged since the last upload of $bucket/$rete_name ($digest); nothing to do"
+    exit 0
+  fi
 fi
 
 # Pick the builder. The native rete CLI runs outside WebAssembly, so it is not
@@ -163,12 +169,8 @@ if [ -n "$rete_bin" ]; then
     *0.8.1*) ;;
     *) echo "warning: $rete_bin is '$version'; the Worker reads files from rete 0.8.1" >&2 ;;
   esac
-  echo "building $rete_name ($format) with the native rete CLI: $rete_bin"
-  "$rete_bin" build "$rdf" --format "$format" -o "$rete"
-else
-  echo "building $rete_name ($format) with the wasm engine"
-  node "$root/scripts/build-rete.mjs" "$rdf" "$format" "$rete"
 fi
+build_rete "$rdf" "$format" "$rete" "$rete_bin"
 
 if [ "$build_only" -eq 1 ]; then
   # Keep the built file: the trap would delete the work directory.
@@ -178,21 +180,11 @@ if [ "$build_only" -eq 1 ]; then
   exit 0
 fi
 
-# Upload through R2's S3-compatible API with a SigV4-signed PUT.
-endpoint="https://$CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com"
-echo "uploading to R2 object $bucket/$rete_name via $endpoint"
-curl -fsS \
-  --aws-sigv4 "aws:amz:auto:s3" \
-  --user "$R2_ACCESS_KEY_ID:$R2_SECRET_ACCESS_KEY" \
-  -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
-  -T "$rete" \
-  "$endpoint/$bucket/$rete_name"
+# Upload, recording the input's digest for the next run's check.
+echo "uploading to R2 object $bucket/$rete_name"
+r2_put "$endpoint" "$bucket/$rete_name" "$rete" "$digest"
 
 # The Worker reads the same object through the S3 endpoint, signing each read
 # with the same key pair, which it gets as secrets.
-echo "deploying worker $worker reading $endpoint/$bucket/$rete_name"
-(cd "$root" && npx wrangler deploy --name "$worker" --var "DATA_URL:$endpoint/$bucket/$rete_name" \
-  --compatibility-flags nodejs_compat --compatibility-flags handle_cross_request_promise_resolution)
-printf '%s' "$R2_ACCESS_KEY_ID" | (cd "$root" && npx wrangler secret put R2_ACCESS_KEY_ID --name "$worker")
-printf '%s' "$R2_SECRET_ACCESS_KEY" | (cd "$root" && npx wrangler secret put R2_SECRET_ACCESS_KEY --name "$worker")
+r2_deploy_worker "$worker" "$endpoint/$bucket/$rete_name"
 echo "done"
