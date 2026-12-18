@@ -1,4 +1,4 @@
-import { runQuery, type Source } from "./store";
+import { dataVersion, runQuery, type Source } from "./store";
 import { answer } from "./results";
 import { acceptsHtml, editorPage } from "./editor-page";
 
@@ -86,6 +86,25 @@ const handler: ExportedHandler<Env> = {
     }
     const source = sourceFrom(env);
 
+    // The ETag names the uploaded code, the data (the .rete's content hash) and
+    // the query, so a client's cached copy is reused only while all three match.
+    // It is computed before the query runs, so a 304 costs no query.
+    let etag: string;
+    try {
+      etag = await responseEtag(env, source, query, request.headers.get("Accept"));
+    } catch (error) {
+      return new Response(`Query failed: ${message(error)}\n`, {
+        status: 502,
+        headers: CORS_HEADERS,
+      });
+    }
+    if (matchesEtag(request.headers.get("If-None-Match"), etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: { ...CORS_HEADERS, ETag: etag, "Cache-Control": "no-cache", Vary: "Accept" },
+      });
+    }
+
     let result;
     try {
       result = await answer(
@@ -102,7 +121,13 @@ const handler: ExportedHandler<Env> = {
 
     return new Response(result.body, {
       status: result.status,
-      headers: { ...CORS_HEADERS, "Content-Type": result.contentType },
+      headers: {
+        ...CORS_HEADERS,
+        "Content-Type": result.contentType,
+        ETag: etag,
+        "Cache-Control": "no-cache",
+        Vary: "Accept",
+      },
     });
   },
 };
@@ -141,6 +166,34 @@ async function extractQuery(
 // a 502 rather than a 400.
 function isQueryError(error: unknown): boolean {
   return /parse|syntax|unexpected|expected/i.test(message(error));
+}
+
+// A strong ETag: the uploaded Worker version, the data's content hash, and a
+// digest of the query and the Accept header that picks the representation.
+async function responseEtag(
+  env: Env,
+  source: Source,
+  query: string,
+  accept: string | null,
+): Promise<string> {
+  const data = await dataVersion(source);
+  const version = env.CF_VERSION_METADATA?.id ?? "dev";
+  const bytes = new TextEncoder().encode(JSON.stringify([query, accept ?? ""]));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `"${version}-${data}-${hex.slice(0, 32)}"`;
+}
+
+// If-None-Match may list several tags, or be "*". A weak tag matches too,
+// since this comparison is for cache reuse.
+function matchesEtag(header: string | null, etag: string): boolean {
+  if (header === null) {
+    return false;
+  }
+  return header.split(",").some((candidate) => {
+    const tag = candidate.trim().replace(/^W\//, "");
+    return tag === "*" || tag === etag;
+  });
 }
 
 function editorResponse(endpointUrl: string, env: Env): Response {

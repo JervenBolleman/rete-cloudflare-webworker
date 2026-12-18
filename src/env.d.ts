@@ -7,4 +7,7 @@ interface Env {
   // Optional JSON query limits, e.g. {"maxFetchBytes":134217728}. Unset uses
   // DEFAULT_LIMITS in src/store.ts.
   QUERY_LIMITS?: string;
+  // Set by the version_metadata binding in wrangler.jsonc: the ID of the
+  // uploaded Worker version. It changes with every deploy.
+  CF_VERSION_METADATA?: { id: string };
 }

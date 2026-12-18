@@ -239,6 +239,40 @@ describe("rete SPARQL worker", () => {
     expect(response.status).toBe(200);
     expect(rangeRequests).toBe(before);
   });
+
+  it("sends an ETag and answers a matching If-None-Match with 304", async () => {
+    const query = "SELECT ?name WHERE { ?s <https://schema.org/name> ?name }";
+    const first = await callWorker(sparqlGet(query));
+    const etag = first.headers.get("etag");
+    expect(first.status).toBe(200);
+    expect(etag).toMatch(/^"[^"]+-[0-9a-f]{32}-[0-9a-f]{32}"$/);
+    expect(first.headers.get("cache-control")).toBe("no-cache");
+    await text(first);
+
+    const request = sparqlGet(query);
+    request.headers.set("If-None-Match", etag!);
+    const second = await callWorker(request);
+
+    expect(second.status).toBe(304);
+    expect(second.headers.get("etag")).toBe(etag);
+    expect(await text(second)).toBe("");
+  });
+
+  it("gives a different ETag for a different query and ignores a stale tag", async () => {
+    const names = "SELECT ?name WHERE { ?s <https://schema.org/name> ?name }";
+    const knows = "SELECT ?o WHERE { ?s <https://schema.org/knows> ?o }";
+    const a = await callWorker(sparqlGet(names));
+    const b = await callWorker(sparqlGet(knows));
+    expect(a.headers.get("etag")).not.toBe(b.headers.get("etag"));
+    await text(a);
+    await text(b);
+
+    const request = sparqlGet(knows);
+    request.headers.set("If-None-Match", a.headers.get("etag")!);
+    const response = await callWorker(request);
+
+    expect(response.status).toBe(200);
+  });
 });
 
 describe("signed reads from R2", () => {

@@ -72,6 +72,15 @@ function signingFetch(credentials: S3Credentials) {
   };
 }
 
+// The file's content hash, which the .rete header stores (blake3-16, hex). It
+// changes whenever the file is rebuilt, so it identifies the data a response
+// came from. Reading it opens the file (header only), with no query run.
+export async function dataVersion(source: Source): Promise<string> {
+  engine.setFetch(source.credentials ? signingFetch(source.credentials) : undefined);
+  const graph = await openGraph(source.url);
+  return graph.content_hash();
+}
+
 // Runs a SPARQL query and returns the engine's JSON envelope (see
 // scripts/rete_wasm_async.d.ts for its shape).
 export async function runQuery(source: Source, query: string): Promise<string> {

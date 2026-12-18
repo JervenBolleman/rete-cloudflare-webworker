@@ -4,6 +4,8 @@
 export interface RemoteGraph {
   /** JSON: { quads, ... } from the header and the reads so far. */
   stats(): string;
+  /** The file's content hash (blake3-16, hex): header bytes 8..24. */
+  content_hash(): string;
   free(): void;
 }
 

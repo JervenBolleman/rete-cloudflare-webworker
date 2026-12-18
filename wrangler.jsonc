@@ -10,6 +10,9 @@
   // promise made in one request that settles in a later one ("This promise was
   // created by a request that has since ended").
   "compatibility_flags": ["nodejs_compat"],
+  // Exposes the ID of this uploaded version to the Worker (env.CF_VERSION_METADATA),
+  // which the ETag includes so a new deploy never serves a 304 for old code.
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
   "vars": {
     // URL of the .rete file to query. Replace this before deploying. Two forms:
     //   - With R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY secrets set (see
