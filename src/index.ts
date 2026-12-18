@@ -1,6 +1,7 @@
 import { dataVersion, runQuery, type Source } from "./store";
 import { answer } from "./results";
 import { acceptsHtml, editorPage } from "./editor-page";
+import { usesService } from "./sparql-scan";
 
 // With R2 credentials set, the .rete is read from R2's S3 endpoint with signed
 // requests, so it needs no public URL. Without them, DATA_URL must be public.
@@ -88,21 +89,24 @@ const handler: ExportedHandler<Env> = {
 
     // The ETag names the uploaded code, the data (the .rete's content hash) and
     // the query, so a client's cached copy is reused only while all three match.
-    // It is computed before the query runs, so a 304 costs no query.
-    let etag: string;
-    try {
-      etag = await responseEtag(env, source, query, request.headers.get("Accept"));
-    } catch (error) {
-      return new Response(`Query failed: ${message(error)}\n`, {
-        status: 502,
-        headers: CORS_HEADERS,
-      });
-    }
-    if (matchesEtag(request.headers.get("If-None-Match"), etag)) {
-      return new Response(null, {
-        status: 304,
-        headers: { ...CORS_HEADERS, ETag: etag, "Cache-Control": "no-cache", Vary: "Accept" },
-      });
+    // It is computed before the query runs, so a 304 costs no query. A query
+    // that calls SERVICE depends on other endpoints too, so it gets no ETag.
+    let etag: string | undefined;
+    if (!usesService(query)) {
+      try {
+        etag = await responseEtag(env, source, query, request.headers.get("Accept"));
+      } catch (error) {
+        return new Response(`Query failed: ${message(error)}\n`, {
+          status: 502,
+          headers: CORS_HEADERS,
+        });
+      }
+      if (matchesEtag(request.headers.get("If-None-Match"), etag)) {
+        return new Response(null, {
+          status: 304,
+          headers: { ...CORS_HEADERS, ...cacheHeaders(etag) },
+        });
+      }
     }
 
     let result;
@@ -124,9 +128,7 @@ const handler: ExportedHandler<Env> = {
       headers: {
         ...CORS_HEADERS,
         "Content-Type": result.contentType,
-        ETag: etag,
-        "Cache-Control": "no-cache",
-        Vary: "Accept",
+        ...cacheHeaders(etag),
       },
     });
   },
@@ -166,6 +168,12 @@ async function extractQuery(
 // a 502 rather than a 400.
 function isQueryError(error: unknown): boolean {
   return /parse|syntax|unexpected|expected/i.test(message(error));
+}
+
+// The caching headers for a response. None when there is no ETag (a SERVICE
+// query), so such a response is never cached by validator.
+function cacheHeaders(etag: string | undefined): Record<string, string> {
+  return etag === undefined ? {} : { ETag: etag, "Cache-Control": "no-cache", Vary: "Accept" };
 }
 
 // A strong ETag: the uploaded Worker version, the data's content hash, and a

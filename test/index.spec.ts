@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import engine from "../src/vendor/rete_wasm_async.js";
 import wasmModule from "../src/vendor/rete_wasm_bg.wasm";
 import worker from "../src/index";
+import { usesService } from "../src/sparql-scan";
 
 const NTRIPLES = `<https://example.org/alice> <https://schema.org/name> "Alice" .
 <https://example.org/alice> <https://schema.org/knows> <https://example.org/bob> .
@@ -315,3 +316,36 @@ describe("query limits", () => {
     expect(body.results.bindings.map((b) => b.name.value)).toEqual(["Alice", "Bob"]);
   });
 });
+
+describe("SERVICE detection", () => {
+  it.each([
+    "SELECT * WHERE { SERVICE <https://x.example/sparql> { ?s ?p ?o } }",
+    "select * where { service silent <https://x.example/> { ?s ?p ?o } }",
+    "SELECT * { ?s ?p ?o . FILTER(?o < 3) SERVICE <https://x.example/> { ?a ?b ?c } }",
+    "SELECT * { SERVICE ?endpoint { ?s ?p ?o } }",
+  ])("finds SERVICE in %s", (query) => {
+    expect(usesService(query)).toBe(true);
+  });
+
+  it.each([
+    "SELECT ?service WHERE { ?s ?p ?service }",
+    "PREFIX service: <http://x.example/> SELECT * { ?s service:p ?o }",
+    "SELECT * { ?s ex:service ?o }",
+    "SELECT * { ?s <http://x.example/service> ?o }",
+    "SELECT * { <http://x.example/#service> ?p ?o }",
+    'SELECT * { ?s ?p "SERVICE" }',
+    "SELECT * { ?s ?p ?o } # SERVICE in a comment",
+    "SELECT * { ?s ?p ?o . FILTER(?o < 3) }",
+  ])("does not treat %s as a SERVICE call", (query) => {
+    expect(usesService(query)).toBe(false);
+  });
+
+  it("still sends an ETag when SERVICE appears only in a comment", async () => {
+    const query = "SELECT ?name WHERE { ?s <https://schema.org/name> ?name } # SERVICE";
+    const response = await callWorker(sparqlGet(query));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("etag")).toMatch(/^"/);
+    await text(response);
+  });
+});
+
